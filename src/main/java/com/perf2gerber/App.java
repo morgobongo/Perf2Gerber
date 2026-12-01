@@ -134,6 +134,29 @@ public class App extends Application {
 
         Scene scene = new Scene(root, 1200, 800);
 
+        // Filtre clavier en phase de capture : permet aux flèches de déplacer la sélection
+        // sans que le ScrollPane ou les boutons de la barre d'outils n'interceptent la touche
+        scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, event -> {
+            if (canvas.hasSelection() && !(scene.getFocusOwner() instanceof TextInputControl)) {
+                KeyCode code = event.getCode();
+                int dx = 0;
+                int dy = 0;
+                if (code == KeyCode.LEFT) {
+                    dx = canvas.isViewFlipped() ? 1 : -1;
+                } else if (code == KeyCode.RIGHT) {
+                    dx = canvas.isViewFlipped() ? -1 : 1;
+                } else if (code == KeyCode.UP) {
+                    dy = 1;
+                } else if (code == KeyCode.DOWN) {
+                    dy = -1;
+                }
+                if (dx != 0 || dy != 0) {
+                    canvas.moveSelectionBy(dx, dy);
+                    event.consume();
+                }
+            }
+        });
+
         scene.setOnKeyPressed(event -> {
             KeyCode code = event.getCode();
 
@@ -153,6 +176,7 @@ public class App extends Application {
             // Touche Échap pour tout annuler et revenir au pointeur
             if (code == KeyCode.ESCAPE) {
                 canvas.endCurrentTrace();
+                canvas.clearSelection();
                 btnPointer.setSelected(true);
                 previousToolButton = null;
                 canvas.setCommandPressed(false); // Sécurité
@@ -246,13 +270,17 @@ public class App extends Application {
         itemSave.setOnAction(e -> saveProject());
         itemSaveAs.setOnAction(e -> saveProjectAs());
         itemExport.setOnAction(e -> exportToGerber());
+        
+        MenuItem itemExportSTL = new MenuItem("Export to 3D Print (STL)...");
+        itemExportSTL.setOnAction(e -> exportToSTL());
+
         itemBom.setOnAction(e -> {
             generateBom();
             if (lastBomFile != null) itemUpdateBom.setDisable(false);
         });
         itemUpdateBom.setOnAction(e -> updateBom());
 
-        menuFile.getItems().addAll(itemNew, itemOpen, itemSave, itemSaveAs, sep, itemExport, sep2, itemBom, itemUpdateBom);
+        menuFile.getItems().addAll(itemNew, itemOpen, itemSave, itemSaveAs, sep, itemExport, itemExportSTL, sep2, itemBom, itemUpdateBom);
 
         Menu menuEdit = new Menu("Edit");
         MenuItem itemUndo = new MenuItem("Undo");
@@ -319,7 +347,10 @@ public class App extends Application {
         Button btn = new Button(text);
         btn.setStyle("-fx-background-color: #3C3F41; -fx-text-fill: white; -fx-font-weight: bold;");
         btn.setOnAction(e -> {
-            board.resizeBoard(left, right, bottom, top);
+            canvas.clearSelection();
+            int actualLeft = canvas.isViewFlipped() ? right : left;
+            int actualRight = canvas.isViewFlipped() ? left : right;
+            board.resizeBoard(actualLeft, actualRight, bottom, top);
             canvas.updateSize();
             updateStatusBar();
             canvas.saveState();
@@ -756,6 +787,23 @@ public class App extends Application {
     }
 
     private void exportToGerber() {
+        Alert confirmAlert = new Alert(Alert.AlertType.CONFIRMATION);
+        confirmAlert.setTitle("Gerber Export Options");
+        confirmAlert.setHeaderText("Export Component Footprints to Silkscreen?");
+        confirmAlert.setContentText("Do you want to include the physical footprints of components (boxes, shapes, etc.) on the silkscreen layer?\n\nIf you select 'No', only text labels will be printed.");
+        
+        ButtonType btnYes = new ButtonType("Yes");
+        ButtonType btnNo = new ButtonType("No");
+        ButtonType btnCancel = new ButtonType("Cancel", javafx.scene.control.ButtonBar.ButtonData.CANCEL_CLOSE);
+        
+        confirmAlert.getButtonTypes().setAll(btnYes, btnNo, btnCancel);
+        
+        java.util.Optional<ButtonType> result = confirmAlert.showAndWait();
+        if (result.isEmpty() || result.get() == btnCancel) {
+            return;
+        }
+        boolean exportFootprints = (result.get() == btnYes);
+
         javafx.stage.FileChooser fileChooser = new javafx.stage.FileChooser();
         fileChooser.setTitle("Save Gerber ZIP for JLCPCB");
 
@@ -799,11 +847,11 @@ public class App extends Application {
 
                 // --- EXPORT DU SILKSCREEN (TEXTE) ---
                 java.io.File topSilkFile = new java.io.File(tempDir.toFile(), "board.GTO");
-                com.perf2gerber.exporter.GerberExporter.exportSilkscreenLayer(board, Trace.Layer.TOP, topSilkFile);
+                com.perf2gerber.exporter.GerberExporter.exportSilkscreenLayer(board, Trace.Layer.TOP, topSilkFile, exportFootprints);
 
                 java.io.File bottomSilkFile = new java.io.File(tempDir.toFile(), "board.GBO");
                 com.perf2gerber.exporter.GerberExporter.exportSilkscreenLayer(board, Trace.Layer.BOTTOM,
-                        bottomSilkFile);
+                        bottomSilkFile, exportFootprints);
                 // ----------------------------------------------
 
                 try (java.io.FileOutputStream fos = new java.io.FileOutputStream(zipFile);
@@ -831,12 +879,115 @@ public class App extends Application {
                 alert.setHeaderText("Gerber ZIP generated!");
                 alert.setContentText("Your file is ready for JLCPCB:\n" + zipFile.getAbsolutePath());
                 alert.showAndWait();
-
-            } catch (Exception e) {
-                showError("Export Error", "Could not export ZIP: " + e.getMessage());
+            } catch (Exception ex) {
+                ex.printStackTrace();
+                showError("Export Failed", "Could not write Gerber files: " + ex.getMessage());
             }
         }
     }
+
+    private void exportToSTL() {
+        // Create custom dialog for thickness configuration
+        javafx.scene.control.Dialog<javafx.util.Pair<Double, Double>> dialog = new javafx.scene.control.Dialog<>();
+        dialog.setTitle("STL Export Configuration");
+        dialog.setHeaderText("Configure 3D Print Thicknesses");
+
+        ButtonType exportButtonType = new ButtonType("Export", javafx.scene.control.ButtonBar.ButtonData.OK_DONE);
+        dialog.getDialogPane().getButtonTypes().addAll(exportButtonType, ButtonType.CANCEL);
+
+        javafx.scene.layout.GridPane grid = new javafx.scene.layout.GridPane();
+        grid.setHgap(10);
+        grid.setVgap(10);
+        grid.setPadding(new javafx.geometry.Insets(20, 150, 10, 10));
+
+        javafx.scene.control.TextField baseThicknessField = new javafx.scene.control.TextField("0.8");
+        javafx.scene.control.TextField traceThicknessField = new javafx.scene.control.TextField("0.4");
+
+        grid.add(new javafx.scene.control.Label("Base Thickness (mm):"), 0, 0);
+        grid.add(baseThicknessField, 1, 0);
+        grid.add(new javafx.scene.control.Label("Trace/Pad Thickness (mm):"), 0, 1);
+        grid.add(traceThicknessField, 1, 1);
+
+        dialog.getDialogPane().setContent(grid);
+        javafx.application.Platform.runLater(baseThicknessField::requestFocus);
+
+        dialog.setResultConverter(dialogButton -> {
+            if (dialogButton == exportButtonType) {
+                try {
+                    return new javafx.util.Pair<>(
+                            Double.parseDouble(baseThicknessField.getText()),
+                            Double.parseDouble(traceThicknessField.getText())
+                    );
+                } catch (NumberFormatException e) {
+                    return null;
+                }
+            }
+            return null;
+        });
+
+        java.util.Optional<javafx.util.Pair<Double, Double>> result = dialog.showAndWait();
+
+        result.ifPresent(thicknesses -> {
+            double baseThick = thicknesses.getKey();
+            double traceThick = thicknesses.getValue();
+
+            javafx.stage.DirectoryChooser dirChooser = new javafx.stage.DirectoryChooser();
+            dirChooser.setTitle("Select Directory to Save STLs");
+            
+            if (currentFile != null && currentFile.getParentFile() != null) {
+                dirChooser.setInitialDirectory(currentFile.getParentFile());
+            } else {
+                dirChooser.setInitialDirectory(getDefaultDirectory());
+            }
+
+            java.io.File selectedDir = dirChooser.showDialog(null);
+
+            if (selectedDir != null) {
+                try {
+                    String projName = currentFile != null ? currentFile.getName().replace(".json", "") : "Perf2Gerber";
+                    
+                    java.io.File topFile = new java.io.File(selectedDir, projName + "_Top_Layer.stl");
+                    java.io.File bottomFile = new java.io.File(selectedDir, projName + "_Bottom_Layer.stl");
+
+                    // Show a 'please wait' alert since CSG can take a few seconds
+                    Alert waitAlert = new Alert(Alert.AlertType.INFORMATION);
+                    waitAlert.setTitle("Exporting");
+                    waitAlert.setHeaderText("Generating 3D models...");
+                    waitAlert.setContentText("Please wait. This may take a few moments depending on board size.");
+                    waitAlert.getDialogPane().lookupButton(ButtonType.OK).setDisable(true);
+                    waitAlert.show();
+
+                    // Run in background so UI doesn't freeze completely, though JCSG is fast
+                    new Thread(() -> {
+                        try {
+                            com.perf2gerber.exporter.STLExporter.exportSTL(board, Trace.Layer.TOP, topFile, baseThick, traceThick);
+                            com.perf2gerber.exporter.STLExporter.exportSTL(board, Trace.Layer.BOTTOM, bottomFile, baseThick, traceThick);
+
+                            javafx.application.Platform.runLater(() -> {
+                                waitAlert.close();
+                                Alert successAlert = new Alert(Alert.AlertType.INFORMATION);
+                                successAlert.setTitle("Export Successful");
+                                successAlert.setHeaderText("STL Files Generated!");
+                                successAlert.setContentText("Files saved to:\n" + selectedDir.getAbsolutePath());
+                                successAlert.showAndWait();
+                            });
+                        } catch (Exception ex) {
+                            javafx.application.Platform.runLater(() -> {
+                                waitAlert.close();
+                                ex.printStackTrace();
+                                showError("Export Failed", "Could not generate STL files: " + ex.getMessage());
+                            });
+                        }
+                    }).start();
+
+                } catch (Exception ex) {
+                    showError("Export Failed", "Initialization error: " + ex.getMessage());
+                }
+            }
+        });
+    }
+
+
 
     private java.io.File getDefaultDirectory() {
         java.io.File dir = new java.io.File(System.getProperty("user.home"), "Documents/Perf2Gerber_Projects");

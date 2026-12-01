@@ -22,10 +22,10 @@ import java.util.List;
 
 public class ComponentMakerWindow extends Stage {
     
-    private final int GRID_COLS = 15;
-    private final int GRID_ROWS = 15;
+    private int GRID_COLS = 50;
+    private int GRID_ROWS = 50;
     private final double SPACING_MM = 2.54;
-    private final double ZOOM = 15.0;
+    private double zoomLevel = 15.0;
     private final double PADDING = 20.0;
     
     private Canvas canvas;
@@ -34,8 +34,14 @@ public class ComponentMakerWindow extends Stage {
     private Double dragStartX = null;
     private Double dragStartY = null;
     private CustomComponent.ShapeDef currentShape = null;
+    
+    private boolean isMoveMode = false;
+    private CustomComponent.ShapeDef movingShape = null;
+    private Double movingStartOffsetX = null;
+    private Double movingStartOffsetY = null;
 
     private ToggleButton btnRect;
+    private ToggleButton btnMove;
     private MenuButton btnCircle;
     private String currentShapeType = "RECTANGLE";
     private TextField txtName;
@@ -59,9 +65,20 @@ public class ComponentMakerWindow extends Stage {
         
         btnRect = new ToggleButton("Box");
         btnRect.setSelected(true);
+        
+        btnMove = new ToggleButton("Move");
+        
         btnRect.setOnAction(e -> {
             btnRect.setSelected(true);
+            btnMove.setSelected(false);
+            isMoveMode = false;
             currentShapeType = "RECTANGLE";
+        });
+        
+        btnMove.setOnAction(e -> {
+            btnMove.setSelected(true);
+            btnRect.setSelected(false);
+            isMoveMode = true;
         });
         
         btnCircle = new MenuButton("Circle");
@@ -73,6 +90,8 @@ public class ComponentMakerWindow extends Stage {
             MenuItem item = new MenuItem(lbl);
             item.setOnAction(e -> {
                 btnRect.setSelected(false);
+                btnMove.setSelected(false);
+                isMoveMode = false;
                 btnCircle.setText(lbl);
                 currentShapeType = t;
             });
@@ -117,7 +136,7 @@ public class ComponentMakerWindow extends Stage {
         
         Label lblSep = new Label(" | ");
         lblSep.setTextFill(Color.WHITE);
-        toolbar.getChildren().addAll(btnRect, btnCircle, colorPicker, btnClear, lblSep, cbEdit, btnDelete);
+        toolbar.getChildren().addAll(btnMove, btnRect, btnCircle, colorPicker, btnClear, lblSep, cbEdit, btnDelete);
         
         // Bottom bar
         HBox bottom = new HBox(10);
@@ -136,14 +155,17 @@ public class ComponentMakerWindow extends Stage {
         bottom.getChildren().addAll(lblName, txtName, btnSave);
         
         // Canvas
-        double w = PADDING * 2 + (GRID_COLS - 1) * SPACING_MM * ZOOM;
-        double h = PADDING * 2 + (GRID_ROWS - 1) * SPACING_MM * ZOOM;
+        double w = PADDING * 2 + (GRID_COLS - 1) * SPACING_MM * zoomLevel;
+        double h = PADDING * 2 + (GRID_ROWS - 1) * SPACING_MM * zoomLevel;
         canvas = new Canvas(w, h);
         
         setupMouseEvents();
         
         ScrollPane scrollPane = new ScrollPane(canvas);
         scrollPane.setStyle("-fx-background: #1E1E1E;");
+        // Center scroll pane initially
+        scrollPane.setHvalue(0.5);
+        scrollPane.setVvalue(0.5);
         
         root.setTop(toolbar);
         root.setCenter(scrollPane);
@@ -151,10 +173,27 @@ public class ComponentMakerWindow extends Stage {
         
         setScene(new Scene(root, 600, 600));
         getScene().setOnKeyPressed(e -> {
-            if (e.isShortcutDown() && e.getCode() == javafx.scene.input.KeyCode.Z) {
-                undo();
+            if (e.isShortcutDown()) {
+                if (e.getCode() == javafx.scene.input.KeyCode.Z) {
+                    undo();
+                } else if (e.getCode() == javafx.scene.input.KeyCode.EQUALS || e.getCode() == javafx.scene.input.KeyCode.PLUS) {
+                    zoom(1.1);
+                    e.consume();
+                } else if (e.getCode() == javafx.scene.input.KeyCode.MINUS) {
+                    zoom(1 / 1.1);
+                    e.consume();
+                }
             }
         });
+        draw();
+    }
+    
+    private void zoom(double factor) {
+        zoomLevel *= factor;
+        double w = PADDING * 2 + (GRID_COLS - 1) * SPACING_MM * zoomLevel;
+        double h = PADDING * 2 + (GRID_ROWS - 1) * SPACING_MM * zoomLevel;
+        canvas.setWidth(w);
+        canvas.setHeight(h);
         draw();
     }
     
@@ -180,23 +219,44 @@ public class ComponentMakerWindow extends Stage {
             
             saveState();
             
-            dragStartX = gridX;
-            dragStartY = gridY;
-            
-            String hex = String.format("#%02X%02X%02X", 
-                (int)(colorPicker.getValue().getRed()*255),
-                (int)(colorPicker.getValue().getGreen()*255),
-                (int)(colorPicker.getValue().getBlue()*255));
-            currentShape = new CustomComponent.ShapeDef(gridX, gridY, 0, 0, currentShapeType, hex);
-            shapes.add(currentShape);
+            if (isMoveMode) {
+                for (int i = shapes.size() - 1; i >= 0; i--) {
+                    CustomComponent.ShapeDef s = shapes.get(i);
+                    if (gridX >= s.offsetX && gridX <= s.offsetX + s.width &&
+                        gridY >= s.offsetY && gridY <= s.offsetY + s.height) {
+                        movingShape = s;
+                        movingStartOffsetX = s.offsetX;
+                        movingStartOffsetY = s.offsetY;
+                        dragStartX = gridX;
+                        dragStartY = gridY;
+                        break;
+                    }
+                }
+            } else {
+                dragStartX = gridX;
+                dragStartY = gridY;
+                
+                String hex = String.format("#%02X%02X%02X", 
+                    (int)(colorPicker.getValue().getRed()*255),
+                    (int)(colorPicker.getValue().getGreen()*255),
+                    (int)(colorPicker.getValue().getBlue()*255));
+                currentShape = new CustomComponent.ShapeDef(gridX, gridY, 0, 0, currentShapeType, hex);
+                shapes.add(currentShape);
+            }
             draw();
         });
         
         canvas.setOnMouseDragged(e -> {
-            if (currentShape != null) {
-                double gridX = getGridX(e.getX());
-                double gridY = getGridY(e.getY());
-                
+            double gridX = getGridX(e.getX());
+            double gridY = getGridY(e.getY());
+            
+            if (isMoveMode) {
+                if (movingShape != null && dragStartX != null && dragStartY != null) {
+                    movingShape.offsetX = movingStartOffsetX + (gridX - dragStartX);
+                    movingShape.offsetY = movingStartOffsetY + (gridY - dragStartY);
+                    draw();
+                }
+            } else if (currentShape != null && dragStartX != null && dragStartY != null) {
                 double minX = Math.min(dragStartX, gridX);
                 double minY = Math.min(dragStartY, gridY);
                 double maxX = Math.max(dragStartX, gridX);
@@ -211,35 +271,39 @@ public class ComponentMakerWindow extends Stage {
         });
         
         canvas.setOnMouseReleased(e -> {
-            if (currentShape != null && currentShape.width == 0 && currentShape.height == 0) {
-                shapes.remove(currentShape);
-                if (!undoStack.isEmpty()) undoStack.pop();
-                draw();
+            if (isMoveMode) {
+                movingShape = null;
+            } else if (currentShape != null) {
+                if (currentShape.width == 0 && currentShape.height == 0) {
+                    shapes.remove(currentShape);
+                    if (!undoStack.isEmpty()) undoStack.pop();
+                    draw();
+                }
+                currentShape = null;
             }
-            currentShape = null;
             dragStartX = null;
             dragStartY = null;
         });
     }
     
     private double getGridX(double screenX) {
-        double phys = (screenX - PADDING) / ZOOM;
+        double phys = (screenX - PADDING) / zoomLevel;
         double grid = phys / SPACING_MM;
         return Math.round(grid * 2.0) / 2.0;
     }
     
     private double getGridY(double screenY) {
-        double phys = (screenY - PADDING) / ZOOM;
-        double grid = ((canvas.getHeight() - PADDING - screenY) / ZOOM) / SPACING_MM;
+        double phys = (screenY - PADDING) / zoomLevel;
+        double grid = ((canvas.getHeight() - PADDING - screenY) / zoomLevel) / SPACING_MM;
         return Math.round(grid * 2.0) / 2.0;
     }
     
     private double getScreenX(double gridX) {
-        return PADDING + gridX * SPACING_MM * ZOOM;
+        return PADDING + gridX * SPACING_MM * zoomLevel;
     }
     
     private double getScreenY(double gridY) {
-        return canvas.getHeight() - PADDING - gridY * SPACING_MM * ZOOM;
+        return canvas.getHeight() - PADDING - gridY * SPACING_MM * zoomLevel;
     }
     
     private void draw() {
@@ -249,8 +313,8 @@ public class ComponentMakerWindow extends Stage {
         
         // Draw grid as inactive pads
         gc.setFill(Color.web("#4A3C13"));
-        double copperRadius = 2.0 * ZOOM / 2.0;
-        double holeRadius = 1.0 * ZOOM / 2.0;
+        double copperRadius = 2.0 * zoomLevel / 2.0;
+        double holeRadius = 1.0 * zoomLevel / 2.0;
         for (int x = 0; x < GRID_COLS; x++) {
             for (int y = 0; y < GRID_ROWS; y++) {
                 double sx = getScreenX(x);
@@ -275,8 +339,8 @@ public class ComponentMakerWindow extends Stage {
         for (CustomComponent.ShapeDef shape : shapes) {
             double sx = getScreenX(shape.offsetX);
             double sy = getScreenY(shape.offsetY);
-            double sw = shape.width * SPACING_MM * ZOOM;
-            double sh = shape.height * SPACING_MM * ZOOM;
+            double sw = shape.width * SPACING_MM * zoomLevel;
+            double sh = shape.height * SPACING_MM * zoomLevel;
             
             Color shapeColor = Color.web(shape.color != null ? shape.color : "#5C8A5C");
             gc.setFill(new Color(shapeColor.getRed(), shapeColor.getGreen(), shapeColor.getBlue(), 0.4));
@@ -336,8 +400,8 @@ public class ComponentMakerWindow extends Stage {
         
         double cx = 0, cy = 0;
         if (!shapes.isEmpty()) {
-            cx = (minX + maxX) / 2.0;
-            cy = (minY + maxY) / 2.0;
+            cx = Math.round((minX + maxX) / 2.0);
+            cy = Math.round((minY + maxY) / 2.0);
         }
         
         // Copy lists with center offset applied

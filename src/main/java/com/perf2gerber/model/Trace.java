@@ -77,6 +77,22 @@ public class Trace {
         segments.addAll(newSegments);
     }
 
+    /**
+     * Shifts only the points at the specified segment indices by (dx, dy).
+     * Used when moving a multi-selection containing whole or partial traces.
+     */
+    public void shiftPointsByIndices(java.util.Set<Integer> indices, int dx, int dy) {
+        if (indices == null || indices.isEmpty() || (dx == 0 && dy == 0)) {
+            return;
+        }
+        for (int i = 0; i < segments.size(); i++) {
+            if (indices.contains(i)) {
+                GridPoint pt = segments.get(i);
+                segments.set(i, new GridPoint(pt.x() + dx, pt.y() + dy));
+            }
+        }
+    }
+
     // --- Standard Getters ---
 
     public Layer getLayer() {

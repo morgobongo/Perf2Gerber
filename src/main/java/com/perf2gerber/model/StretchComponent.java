@@ -13,6 +13,13 @@ public class StretchComponent extends Component {
     public void setEndY(int endY) { this.endY = endY; }
 
     @Override
+    public void shift(int dx, int dy) {
+        super.shift(dx, dy);
+        this.endX += dx;
+        this.endY += dy;
+    }
+
+    @Override
     public Component cloneComponent() {
         StretchComponent clone = new StretchComponent();
         clone.setName(this.getName());

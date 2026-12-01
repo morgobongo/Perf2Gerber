@@ -77,6 +77,15 @@ public abstract class Component {
         this.startY = startY;
     }
 
+    /**
+     * Shifts this component's grid coordinates by the given delta.
+     * Used when resizing the board from the Left or Bottom.
+     */
+    public void shift(int dx, int dy) {
+        this.startX += dx;
+        this.startY += dy;
+    }
+
     public double getRotation() {
         return rotation;
     }

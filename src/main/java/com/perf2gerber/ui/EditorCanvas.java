@@ -76,6 +76,34 @@ public class EditorCanvas extends Canvas {
     private com.perf2gerber.model.TextLabel draggedTextLabel = null;
     private javafx.scene.control.ContextMenu activeContextMenu = null;
 
+    // --- MULTI-SELECTION (BOÎTE DE SÉLECTION & DÉPLACEMENT DE GROUPE) ---
+    private record GridPos(int x, int y) {}
+    private record PadProps(double copperDiameter, double holeDiameter) {}
+
+    private final java.util.Set<Component> selectedComponents = new java.util.LinkedHashSet<>();
+    private final java.util.Map<GridPos, PadProps> selectedPads = new java.util.LinkedHashMap<>();
+    private final java.util.Map<Trace, java.util.Set<Integer>> selectedTracePoints = new java.util.LinkedHashMap<>();
+    private final java.util.Set<com.perf2gerber.model.TextLabel> selectedTextLabels = new java.util.LinkedHashSet<>();
+    // Pads actifs non sélectionnés temporairement recouverts pendant un déplacement
+    private final java.util.Map<GridPos, PadProps> coveredPads = new java.util.HashMap<>();
+
+    private boolean isSelectingBox = false;
+    private boolean selectionBoxAdditive = false;
+    private double selectBoxStartX = 0;
+    private double selectBoxStartY = 0;
+    private double selectBoxEndX = 0;
+    private double selectBoxEndY = 0;
+    // Snapshot de la sélection existante avant une sélection additive
+    private final java.util.Set<Component> baseSelectedComponents = new java.util.LinkedHashSet<>();
+    private final java.util.Map<GridPos, PadProps> baseSelectedPads = new java.util.LinkedHashMap<>();
+    private final java.util.Map<Trace, java.util.Set<Integer>> baseSelectedTracePoints = new java.util.LinkedHashMap<>();
+    private final java.util.Set<com.perf2gerber.model.TextLabel> baseSelectedTextLabels = new java.util.LinkedHashSet<>();
+
+    private boolean isDraggingSelection = false;
+    private int groupDragLastGridX = 0;
+    private int groupDragLastGridY = 0;
+    private boolean selectionMovedDuringDrag = false;
+
     public EditorCanvas(Board board) {
         this.board = board;
         updateSize();
@@ -102,6 +130,7 @@ public class EditorCanvas extends Canvas {
 
             String previousState = undoStack.peek(); // Get previous state
             this.board = gson.fromJson(previousState, Board.class);
+            clearSelectionInternal();
             if (onBoardReplaced != null)
                 onBoardReplaced.accept(this.board);
             updateSize();
@@ -116,6 +145,7 @@ public class EditorCanvas extends Canvas {
             String nextState = redoStack.pop();
             undoStack.push(nextState);
             this.board = gson.fromJson(nextState, Board.class);
+            clearSelectionInternal();
             if (onBoardReplaced != null)
                 onBoardReplaced.accept(this.board);
             updateSize();
@@ -242,6 +272,7 @@ public class EditorCanvas extends Canvas {
         });
 
         dialog.showAndWait().ifPresent(vals -> {
+            clearSelectionInternal();
             board.resizeBoard(vals[0], vals[1], vals[2], vals[3]);
             updateSize();
             saveState();
@@ -295,6 +326,10 @@ public class EditorCanvas extends Canvas {
         dialog.showAndWait().ifPresent(vals -> {
             targetPad.setCopperDiameter(vals[0]);
             targetPad.setHoleDiameter(vals[1]);
+            GridPos gp = new GridPos(targetPad.getGridX(), targetPad.getGridY());
+            if (selectedPads.containsKey(gp)) {
+                selectedPads.put(gp, new PadProps(vals[0], vals[1]));
+            }
             saveState();
             draw();
         });
@@ -323,6 +358,9 @@ public class EditorCanvas extends Canvas {
             this.isPlacingSecondPoint = false;
             this.activeStretchPart = null;
         }
+        if (tool != Tool.POINTER) {
+            clearSelectionInternal();
+        }
         endCurrentTrace();
         draw();
     }
@@ -346,6 +384,10 @@ public class EditorCanvas extends Canvas {
     public void setViewFlipped(boolean flipped) {
         this.isViewFlipped = flipped;
         draw();
+    }
+
+    public boolean isViewFlipped() {
+        return this.isViewFlipped;
     }
 
     public void setHideUnusedPads(boolean hide) {
@@ -450,6 +492,393 @@ public class EditorCanvas extends Canvas {
             onCursorMoved.accept(hoverGridX, hoverGridY);
     }
 
+    // --- MULTI-SELECTION & GROUP MOVE HELPERS ---
+
+    public boolean hasSelection() {
+        return !selectedComponents.isEmpty()
+                || !selectedPads.isEmpty()
+                || !selectedTracePoints.isEmpty()
+                || !selectedTextLabels.isEmpty();
+    }
+
+    private void clearSelectionInternal() {
+        selectedComponents.clear();
+        selectedPads.clear();
+        selectedTracePoints.clear();
+        selectedTextLabels.clear();
+        coveredPads.clear();
+        baseSelectedComponents.clear();
+        baseSelectedPads.clear();
+        baseSelectedTracePoints.clear();
+        baseSelectedTextLabels.clear();
+        isSelectingBox = false;
+        selectionBoxAdditive = false;
+        isDraggingSelection = false;
+        selectionMovedDuringDrag = false;
+        setCursor(javafx.scene.Cursor.DEFAULT);
+    }
+
+    public void clearSelection() {
+        clearSelectionInternal();
+        draw();
+    }
+
+    private int worldToGridX(double worldX) {
+        double rawGridX = (worldX - padding) / physicalToScreen(board.getGridSpacing());
+        int gx = (int) Math.round(rawGridX);
+        return isViewFlipped ? (board.getColumns() - 1) - gx : gx;
+    }
+
+    private int worldToGridY(double worldY) {
+        double rawGridYScreen = (worldY - padding) / physicalToScreen(board.getGridSpacing());
+        return board.getRows() - 1 - (int) Math.round(rawGridYScreen);
+    }
+
+    private double worldToContinuousGridX(double worldX) {
+        double rawGridX = (worldX - padding) / physicalToScreen(board.getGridSpacing());
+        return isViewFlipped ? (board.getColumns() - 1) - rawGridX : rawGridX;
+    }
+
+    private double worldToContinuousGridY(double worldY) {
+        double rawGridYScreen = (worldY - padding) / physicalToScreen(board.getGridSpacing());
+        return (board.getRows() - 1) - rawGridYScreen;
+    }
+
+    private boolean isComponentInBox(Component c, double minGX, double maxGX, double minGY, double maxGY) {
+        if (c instanceof StretchComponent sc) {
+            boolean startIn = sc.getStartX() >= minGX && sc.getStartX() <= maxGX
+                    && sc.getStartY() >= minGY && sc.getStartY() <= maxGY;
+            boolean endIn = sc.getEndX() >= minGX && sc.getEndX() <= maxGX
+                    && sc.getEndY() >= minGY && sc.getEndY() <= maxGY;
+            if ("Visual Box".equals(sc.getType())) {
+                // Nécessite les deux coins pour ne pas attraper une boîte d'arrière-plan par erreur
+                return startIn && endIn;
+            }
+            double midX = (sc.getStartX() + sc.getEndX()) / 2.0;
+            double midY = (sc.getStartY() + sc.getEndY()) / 2.0;
+            boolean midIn = midX >= minGX && midX <= maxGX && midY >= minGY && midY <= maxGY;
+            return startIn || endIn || midIn;
+        }
+        if (c.getStartX() >= minGX && c.getStartX() <= maxGX
+                && c.getStartY() >= minGY && c.getStartY() <= maxGY) {
+            return true;
+        }
+        if (c instanceof FixedComponent fc) {
+            boolean isTransistor = "Transistor".equals(fc.getType())
+                    || (fc.getName() != null && fc.getName().startsWith("Q") && fc.getType() == null);
+            if (!isTransistor) {
+                int pinsPerSide = 4;
+                try {
+                    if (fc.getPinoutOrCount() != null) {
+                        pinsPerSide = Integer.parseInt(fc.getPinoutOrCount()) / 2;
+                    }
+                } catch (Exception ignored) {
+                }
+                double localVx = -1.5;
+                double localVy = (pinsPerSide - 1) / 2.0;
+                double rad = Math.toRadians(fc.getRotation());
+                double rotVx = localVx * Math.cos(rad) - localVy * Math.sin(rad);
+                double rotVy = localVx * Math.sin(rad) + localVy * Math.cos(rad);
+                double centerGX = fc.getStartX() + rotVx;
+                double centerGY = fc.getStartY() - rotVy;
+                return centerGX >= minGX && centerGX <= maxGX && centerGY >= minGY && centerGY <= maxGY;
+            }
+        }
+        if (c instanceof com.perf2gerber.model.CustomComponent cc && cc.getShapes() != null) {
+            double rad = Math.toRadians(cc.getRotation());
+            for (com.perf2gerber.model.CustomComponent.ShapeDef s : cc.getShapes()) {
+                double localVx = s.offsetX + s.width / 2.0;
+                double localVy = -(s.offsetY + s.height / 2.0);
+                double rotVx = localVx * Math.cos(rad) - localVy * Math.sin(rad);
+                double rotVy = localVx * Math.sin(rad) + localVy * Math.cos(rad);
+                double cx = cc.getStartX() + rotVx;
+                double cy = cc.getStartY() - rotVy;
+                if (cx >= minGX && cx <= maxGX && cy >= minGY && cy <= maxGY) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void snapshotSelectionAsBase() {
+        baseSelectedComponents.clear();
+        baseSelectedComponents.addAll(selectedComponents);
+        baseSelectedPads.clear();
+        baseSelectedPads.putAll(selectedPads);
+        baseSelectedTracePoints.clear();
+        for (java.util.Map.Entry<Trace, java.util.Set<Integer>> e : selectedTracePoints.entrySet()) {
+            baseSelectedTracePoints.put(e.getKey(), new java.util.LinkedHashSet<>(e.getValue()));
+        }
+        baseSelectedTextLabels.clear();
+        baseSelectedTextLabels.addAll(selectedTextLabels);
+    }
+
+    private void updateSelectionFromBox() {
+        double gx1 = worldToContinuousGridX(selectBoxStartX);
+        double gy1 = worldToContinuousGridY(selectBoxStartY);
+        double gx2 = worldToContinuousGridX(selectBoxEndX);
+        double gy2 = worldToContinuousGridY(selectBoxEndY);
+
+        double minGX = Math.min(gx1, gx2);
+        double maxGX = Math.max(gx1, gx2);
+        double minGY = Math.min(gy1, gy2);
+        double maxGY = Math.max(gy1, gy2);
+
+        selectedComponents.clear();
+        selectedPads.clear();
+        selectedTracePoints.clear();
+        selectedTextLabels.clear();
+        coveredPads.clear();
+
+        if (selectionBoxAdditive) {
+            selectedComponents.addAll(baseSelectedComponents);
+            selectedPads.putAll(baseSelectedPads);
+            for (java.util.Map.Entry<Trace, java.util.Set<Integer>> e : baseSelectedTracePoints.entrySet()) {
+                selectedTracePoints.put(e.getKey(), new java.util.LinkedHashSet<>(e.getValue()));
+            }
+            selectedTextLabels.addAll(baseSelectedTextLabels);
+        }
+
+        // 1. Pads actifs dans la boîte
+        for (int x = 1; x < board.getColumns() - 1; x++) {
+            for (int y = 1; y < board.getRows() - 1; y++) {
+                Pad pad = board.getPad(x, y);
+                if (pad != null && pad.isUsed()) {
+                    if (x >= minGX && x <= maxGX && y >= minGY && y <= maxGY) {
+                        selectedPads.put(new GridPos(x, y),
+                                new PadProps(pad.getCopperDiameter(), pad.getHoleDiameter()));
+                    }
+                }
+            }
+        }
+
+        // 2. Traces (TOP et BOTTOM) dont les sommets sont dans la boîte
+        if (board.getTraces() != null) {
+            for (Trace trace : board.getTraces()) {
+                List<Trace.GridPoint> pts = trace.getSegments();
+                java.util.Set<Integer> matched = selectedTracePoints.containsKey(trace)
+                        ? new java.util.LinkedHashSet<>(selectedTracePoints.get(trace))
+                        : new java.util.LinkedHashSet<>();
+                for (int i = 0; i < pts.size(); i++) {
+                    Trace.GridPoint pt = pts.get(i);
+                    if (pt.x() >= minGX && pt.x() <= maxGX && pt.y() >= minGY && pt.y() <= maxGY) {
+                        matched.add(i);
+                    }
+                }
+                if (!matched.isEmpty()) {
+                    selectedTracePoints.put(trace, matched);
+                }
+            }
+        }
+
+        // 3. Composants dans la boîte
+        if (!hideComponents && board.getComponents() != null) {
+            for (Component c : board.getComponents()) {
+                if (isComponentInBox(c, minGX, maxGX, minGY, maxGY)) {
+                    selectedComponents.add(c);
+                }
+            }
+        }
+
+        // 4. Textes dans la boîte
+        if (board.getTextLabels() != null) {
+            double gs = board.getGridSpacing();
+            for (com.perf2gerber.model.TextLabel label : board.getTextLabels()) {
+                double lx = label.getX() / gs;
+                double ly = label.getY() / gs;
+                if (lx >= minGX && lx <= maxGX && ly >= minGY && ly <= maxGY) {
+                    selectedTextLabels.add(label);
+                }
+            }
+        }
+    }
+
+    private boolean isPointOnSelection(double worldX, double worldY) {
+        if (!hasSelection()) {
+            return false;
+        }
+        double continuousGridX = worldToContinuousGridX(worldX);
+        double continuousGridY = worldToContinuousGridY(worldY);
+        double gs = board.getGridSpacing();
+        double physX = continuousGridX * gs;
+        double physY = continuousGridY * gs;
+
+        for (Component c : selectedComponents) {
+            if (c.contains(continuousGridX, continuousGridY)) {
+                return true;
+            }
+        }
+        for (GridPos pos : selectedPads.keySet()) {
+            if (Math.hypot(continuousGridX - pos.x(), continuousGridY - pos.y()) <= 0.55) {
+                return true;
+            }
+        }
+        for (java.util.Map.Entry<Trace, java.util.Set<Integer>> entry : selectedTracePoints.entrySet()) {
+            List<Trace.GridPoint> pts = entry.getKey().getSegments();
+            java.util.Set<Integer> indices = entry.getValue();
+            for (int idx : indices) {
+                if (idx >= 0 && idx < pts.size()) {
+                    Trace.GridPoint pt = pts.get(idx);
+                    if (Math.hypot(physX - pt.x() * gs, physY - pt.y() * gs) < 1.3) {
+                        return true;
+                    }
+                }
+            }
+            for (int i = 0; i < pts.size() - 1; i++) {
+                if (indices.contains(i) || indices.contains(i + 1)) {
+                    double ax = pts.get(i).x() * gs;
+                    double ay = pts.get(i).y() * gs;
+                    double bx = pts.get(i + 1).x() * gs;
+                    double by = pts.get(i + 1).y() * gs;
+                    if (distToSegment(physX, physY, ax, ay, bx, by) < 1.3) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for (com.perf2gerber.model.TextLabel label : selectedTextLabels) {
+            if (Math.abs(label.getX() - physX) < 3.0 && Math.abs(label.getY() - physY) < 3.0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Déplace tous les éléments sélectionnés (composants, pads, traces, textes) de (dx, dy) trous.
+     * Utilisé aussi bien par les flèches du clavier que par le glisser-déposer à la souris.
+     */
+    public boolean moveSelectionBy(int dx, int dy) {
+        int[] moved = moveSelectionDelta(dx, dy, true);
+        return moved[0] != 0 || moved[1] != 0;
+    }
+
+    private int[] moveSelectionDelta(int dx, int dy, boolean saveUndo) {
+        if ((dx == 0 && dy == 0) || !hasSelection() || board == null) {
+            return new int[] { 0, 0 };
+        }
+
+        int minGrid = 1;
+        int maxGridX = board.getColumns() - 2;
+        int maxGridY = board.getRows() - 2;
+        double gs = board.getGridSpacing();
+
+        // 1. Calcul des bornes autorisées pour ne rien perdre hors du circuit
+        int minAllowedDx = Integer.MIN_VALUE / 2;
+        int maxAllowedDx = Integer.MAX_VALUE / 2;
+        int minAllowedDy = Integer.MIN_VALUE / 2;
+        int maxAllowedDy = Integer.MAX_VALUE / 2;
+
+        for (GridPos pos : selectedPads.keySet()) {
+            minAllowedDx = Math.max(minAllowedDx, minGrid - pos.x());
+            maxAllowedDx = Math.min(maxAllowedDx, maxGridX - pos.x());
+            minAllowedDy = Math.max(minAllowedDy, minGrid - pos.y());
+            maxAllowedDy = Math.min(maxAllowedDy, maxGridY - pos.y());
+        }
+        for (java.util.Map.Entry<Trace, java.util.Set<Integer>> entry : selectedTracePoints.entrySet()) {
+            List<Trace.GridPoint> pts = entry.getKey().getSegments();
+            for (int idx : entry.getValue()) {
+                if (idx >= 0 && idx < pts.size()) {
+                    Trace.GridPoint pt = pts.get(idx);
+                    minAllowedDx = Math.max(minAllowedDx, minGrid - pt.x());
+                    maxAllowedDx = Math.min(maxAllowedDx, maxGridX - pt.x());
+                    minAllowedDy = Math.max(minAllowedDy, minGrid - pt.y());
+                    maxAllowedDy = Math.min(maxAllowedDy, maxGridY - pt.y());
+                }
+            }
+        }
+        for (Component c : selectedComponents) {
+            minAllowedDx = Math.max(minAllowedDx, minGrid - c.getStartX());
+            maxAllowedDx = Math.min(maxAllowedDx, maxGridX - c.getStartX());
+            minAllowedDy = Math.max(minAllowedDy, minGrid - c.getStartY());
+            maxAllowedDy = Math.min(maxAllowedDy, maxGridY - c.getStartY());
+            if (c instanceof StretchComponent sc) {
+                minAllowedDx = Math.max(minAllowedDx, minGrid - sc.getEndX());
+                maxAllowedDx = Math.min(maxAllowedDx, maxGridX - sc.getEndX());
+                minAllowedDy = Math.max(minAllowedDy, minGrid - sc.getEndY());
+                maxAllowedDy = Math.min(maxAllowedDy, maxGridY - sc.getEndY());
+            }
+        }
+        for (com.perf2gerber.model.TextLabel label : selectedTextLabels) {
+            int lx = (int) Math.round(label.getX() / gs);
+            int ly = (int) Math.round(label.getY() / gs);
+            minAllowedDx = Math.max(minAllowedDx, -lx);
+            maxAllowedDx = Math.min(maxAllowedDx, (board.getColumns() - 1) - lx);
+            minAllowedDy = Math.max(minAllowedDy, -ly);
+            maxAllowedDy = Math.min(maxAllowedDy, (board.getRows() - 1) - ly);
+        }
+
+        int clampedDx = Math.max(minAllowedDx, Math.min(maxAllowedDx, dx));
+        int clampedDy = Math.max(minAllowedDy, Math.min(maxAllowedDy, dy));
+        if (clampedDx == 0 && clampedDy == 0) {
+            return new int[] { 0, 0 };
+        }
+
+        // 2. Déplacement sûr des pads (préserve les pads adjacents et ceux survolés temporairement)
+        if (!selectedPads.isEmpty()) {
+            // a) Libérer les anciennes cases (et restaurer les pads non sélectionnés qui étaient dessous)
+            for (GridPos oldPos : selectedPads.keySet()) {
+                Pad oldPad = board.getPad(oldPos.x(), oldPos.y());
+                if (oldPad != null) {
+                    PadProps restored = coveredPads.remove(oldPos);
+                    if (restored != null) {
+                        oldPad.activate();
+                        oldPad.setCopperDiameter(restored.copperDiameter());
+                        oldPad.setHoleDiameter(restored.holeDiameter());
+                    } else {
+                        oldPad.deactivate();
+                    }
+                }
+            }
+            // b) Placer aux nouvelles cases (en sauvegardant tout pad actif non sélectionné déjà présent)
+            java.util.Map<GridPos, PadProps> nextSelectedPads = new java.util.LinkedHashMap<>();
+            for (java.util.Map.Entry<GridPos, PadProps> entry : selectedPads.entrySet()) {
+                GridPos oldPos = entry.getKey();
+                PadProps props = entry.getValue();
+                GridPos newPos = new GridPos(oldPos.x() + clampedDx, oldPos.y() + clampedDy);
+                Pad destPad = board.getPad(newPos.x(), newPos.y());
+                if (destPad != null) {
+                    if (destPad.isUsed() && !coveredPads.containsKey(newPos)) {
+                        coveredPads.put(newPos, new PadProps(destPad.getCopperDiameter(), destPad.getHoleDiameter()));
+                    }
+                    destPad.activate();
+                    destPad.setCopperDiameter(props.copperDiameter());
+                    destPad.setHoleDiameter(props.holeDiameter());
+                }
+                nextSelectedPads.put(newPos, props);
+            }
+            selectedPads.clear();
+            selectedPads.putAll(nextSelectedPads);
+        }
+
+        // 3. Déplacement des traces sélectionnées
+        for (java.util.Map.Entry<Trace, java.util.Set<Integer>> entry : selectedTracePoints.entrySet()) {
+            entry.getKey().shiftPointsByIndices(entry.getValue(), clampedDx, clampedDy);
+        }
+
+        // 4. Déplacement des composants sélectionnés
+        for (Component c : selectedComponents) {
+            c.shift(clampedDx, clampedDy);
+        }
+
+        // 5. Déplacement des textes sélectionnés
+        if (!selectedTextLabels.isEmpty()) {
+            double dxMm = clampedDx * gs;
+            double dyMm = clampedDy * gs;
+            for (com.perf2gerber.model.TextLabel label : selectedTextLabels) {
+                label.setX(label.getX() + dxMm);
+                label.setY(label.getY() + dyMm);
+            }
+        }
+
+        if (saveUndo) {
+            saveState();
+        }
+        draw();
+        return new int[] { clampedDx, clampedDy };
+    }
+
     private void setupMouseListeners() {
         this.setOnScroll(event -> {
             panX += event.getDeltaX();
@@ -486,6 +915,12 @@ public class EditorCanvas extends Canvas {
                 activeStretchPart.setEndY(hoverGridY);
             }
 
+            if (currentTool == Tool.POINTER && hasSelection() && isPointOnSelection(worldX, worldY)) {
+                setCursor(javafx.scene.Cursor.MOVE);
+            } else {
+                setCursor(javafx.scene.Cursor.DEFAULT);
+            }
+
             // Unconditionally draw on mouse move to restore Phantom Wire rendering!
             draw();
         });
@@ -495,20 +930,41 @@ public class EditorCanvas extends Canvas {
             double worldY = convertToWorldY(event.getY());
             updateHoverPosition(worldX, worldY);
 
-            // Drag Components
+            // Boîte de sélection (Marquee) en cours
+            if (currentTool == Tool.POINTER && isSelectingBox) {
+                selectBoxEndX = worldX;
+                selectBoxEndY = worldY;
+                updateSelectionFromBox();
+                draw();
+                return;
+            }
+
+            // Déplacement d'un groupe sélectionné (composants, pads, traces, textes)
+            if (currentTool == Tool.POINTER && isDraggingSelection) {
+                int curGX = worldToGridX(worldX);
+                int curGY = worldToGridY(worldY);
+                int deltaX = curGX - groupDragLastGridX;
+                int deltaY = curGY - groupDragLastGridY;
+
+                if (deltaX != 0 || deltaY != 0) {
+                    int[] moved = moveSelectionDelta(deltaX, deltaY, false);
+                    if (moved[0] != 0 || moved[1] != 0) {
+                        groupDragLastGridX += moved[0];
+                        groupDragLastGridY += moved[1];
+                        selectionMovedDuringDrag = true;
+                    }
+                }
+                return;
+            }
+
+            // Drag Components (legacy fallback)
             if (currentTool == Tool.POINTER && draggedPart != null) {
                 if (hoverGridX != null && hoverGridY != null && dragStartGridX != null && dragStartGridY != null) {
                     int deltaX = hoverGridX - dragStartGridX;
                     int deltaY = hoverGridY - dragStartGridY;
 
                     if (deltaX != 0 || deltaY != 0) {
-                        draggedPart.setStartX(draggedPart.getStartX() + deltaX);
-                        draggedPart.setStartY(draggedPart.getStartY() + deltaY);
-                        if (draggedPart instanceof StretchComponent) {
-                            StretchComponent sc = (StretchComponent) draggedPart;
-                            sc.setEndX(sc.getEndX() + deltaX);
-                            sc.setEndY(sc.getEndY() + deltaY);
-                        }
+                        draggedPart.shift(deltaX, deltaY);
                         dragStartGridX = hoverGridX;
                         dragStartGridY = hoverGridY;
                     }
@@ -532,6 +988,35 @@ public class EditorCanvas extends Canvas {
         });
 
         this.setOnMouseReleased(event -> {
+            if (isSelectingBox) {
+                double dragDist = Math.hypot(selectBoxEndX - selectBoxStartX, selectBoxEndY - selectBoxStartY);
+                isSelectingBox = false;
+                if (dragDist < 4.0) {
+                    // Simple clic sans glisser : si on clique sur un pad actif, on le sélectionne seul
+                    if (!selectionBoxAdditive && hoverGridX != null && hoverGridY != null) {
+                        Pad clickedPad = board.getPad(hoverGridX, hoverGridY);
+                        if (clickedPad != null && clickedPad.isUsed()) {
+                            selectedPads.put(new GridPos(hoverGridX, hoverGridY),
+                                    new PadProps(clickedPad.getCopperDiameter(), clickedPad.getHoleDiameter()));
+                        }
+                    }
+                } else {
+                    updateSelectionFromBox();
+                }
+                selectionBoxAdditive = false;
+                baseSelectedComponents.clear();
+                baseSelectedPads.clear();
+                baseSelectedTracePoints.clear();
+                baseSelectedTextLabels.clear();
+                draw();
+            }
+            if (isDraggingSelection) {
+                isDraggingSelection = false;
+                if (selectionMovedDuringDrag) {
+                    saveState();
+                    selectionMovedDuringDrag = false;
+                }
+            }
             if (draggedPart != null) {
                 draggedPart = null;
                 saveState();
@@ -605,6 +1090,7 @@ public class EditorCanvas extends Canvas {
                         final Component target = clickedPart;
                         deleteItem.setOnAction(e -> {
                             board.removeComponent(target); // Fix Immutable List crash
+                            selectedComponents.remove(target);
                             saveState();
                             draw(); // Force UI update
                         });
@@ -655,6 +1141,7 @@ public class EditorCanvas extends Canvas {
                         final com.perf2gerber.model.TextLabel targetText = clickedTextLabel;
                         deleteText.setOnAction(e -> {
                             board.getTextLabels().remove(targetText);
+                            selectedTextLabels.remove(targetText);
                             saveState();
                             draw();
                         });
@@ -675,6 +1162,9 @@ public class EditorCanvas extends Canvas {
                             javafx.scene.control.MenuItem deletePad = new javafx.scene.control.MenuItem("Delete Pad");
                             deletePad.setOnAction(e -> {
                                 p.deactivate();
+                                GridPos gp = new GridPos(p.getGridX(), p.getGridY());
+                                selectedPads.remove(gp);
+                                coveredPads.remove(gp);
                                 saveState();
                                 draw();
                             });
@@ -718,6 +1208,7 @@ public class EditorCanvas extends Canvas {
                                         "Delete Trace Segment");
                                 deleteTrace.setOnAction(e -> {
                                     eraseSegmentAt(worldX, worldY);
+                                    selectedTracePoints.clear();
                                     saveState();
                                     draw();
                                 });
@@ -738,18 +1229,67 @@ public class EditorCanvas extends Canvas {
                         return;
                     }
                 } else if (event.getButton() == javafx.scene.input.MouseButton.PRIMARY) {
+                    // 1. Si on clique sur un élément déjà dans la sélection active (sans Cmd), on déplace tout le groupe
+                    if (hasSelection() && !event.isShortcutDown() && isPointOnSelection(worldX, worldY)) {
+                        isDraggingSelection = true;
+                        selectionMovedDuringDrag = false;
+                        groupDragLastGridX = worldToGridX(worldX);
+                        groupDragLastGridY = worldToGridY(worldY);
+                        return;
+                    }
+
+                    // 2. Clic sur un composant non sélectionné
                     if (clickedPart != null) {
-                        draggedPart = clickedPart;
-                        if (hoverGridX != null)
-                            dragStartGridX = hoverGridX;
-                        if (hoverGridY != null)
-                            dragStartGridY = hoverGridY;
+                        if (event.isShortcutDown()) {
+                            if (selectedComponents.contains(clickedPart)) {
+                                selectedComponents.remove(clickedPart);
+                            } else {
+                                selectedComponents.add(clickedPart);
+                            }
+                            draw();
+                            return;
+                        }
+                        clearSelectionInternal();
+                        selectedComponents.add(clickedPart);
+                        isDraggingSelection = true;
+                        selectionMovedDuringDrag = false;
+                        groupDragLastGridX = worldToGridX(worldX);
+                        groupDragLastGridY = worldToGridY(worldY);
+                        draw();
                         return;
                     }
-                    if (clickedTextLabel != null && currentTool == Tool.POINTER) {
+
+                    // 3. Clic sur un texte non sélectionné (glisser libre en mm)
+                    if (clickedTextLabel != null) {
+                        if (event.isShortcutDown()) {
+                            if (selectedTextLabels.contains(clickedTextLabel)) {
+                                selectedTextLabels.remove(clickedTextLabel);
+                            } else {
+                                selectedTextLabels.add(clickedTextLabel);
+                            }
+                            draw();
+                            return;
+                        }
+                        clearSelectionInternal();
                         draggedTextLabel = clickedTextLabel;
+                        draw();
                         return;
                     }
+
+                    // 4. Clic ailleurs (espace vide, pad ou trace) -> démarre une boîte de sélection (Marquee)
+                    selectionBoxAdditive = event.isShortcutDown();
+                    if (selectionBoxAdditive) {
+                        snapshotSelectionAsBase();
+                    } else {
+                        clearSelectionInternal();
+                    }
+                    isSelectingBox = true;
+                    selectBoxStartX = worldX;
+                    selectBoxStartY = worldY;
+                    selectBoxEndX = worldX;
+                    selectBoxEndY = worldY;
+                    draw();
+                    return;
                 }
             }
 
@@ -1049,6 +1589,21 @@ public class EditorCanvas extends Canvas {
             }
         }
 
+        // 2.5 Surbrillance des Pads sélectionnés
+        if (!selectedPads.isEmpty()) {
+            gc.setStroke(Color.web("#00E5FF", 0.95));
+            gc.setLineWidth(2.5);
+            for (GridPos pos : selectedPads.keySet()) {
+                Pad pad = board.getPad(pos.x(), pos.y());
+                if (pad != null) {
+                    double sx = getScreenX(pos.x());
+                    double sy = getScreenY(pos.y());
+                    double r = physicalToScreen(pad.getCopperDiameter()) / 2.0 + physicalToScreen(0.35);
+                    gc.strokeOval(sx - r, sy - r, r * 2, r * 2);
+                }
+            }
+        }
+
         // 3. Dessiner les Traces PAR-DESSUS les pads avec de la transparence
         for (Trace trace : board.getTraces()) {
             boolean isActiveLayer = (trace.getLayer() == activeLayer);
@@ -1069,6 +1624,33 @@ public class EditorCanvas extends Canvas {
                         gc.lineTo(sx, sy);
                 }
                 gc.stroke();
+            }
+        }
+
+        // 3.5 Surbrillance des Traces sélectionnées
+        if (!selectedTracePoints.isEmpty()) {
+            for (java.util.Map.Entry<Trace, java.util.Set<Integer>> entry : selectedTracePoints.entrySet()) {
+                Trace trace = entry.getKey();
+                java.util.Set<Integer> indices = entry.getValue();
+                List<Trace.GridPoint> pts = trace.getSegments();
+                gc.setStroke(Color.web("#00E5FF", 0.85));
+                gc.setLineWidth(physicalToScreen(trace.getWidth() + 0.4));
+                for (int i = 0; i < pts.size() - 1; i++) {
+                    if (indices.contains(i) && indices.contains(i + 1)) {
+                        gc.strokeLine(
+                                getScreenX(pts.get(i).x()), getScreenY(pts.get(i).y()),
+                                getScreenX(pts.get(i + 1).x()), getScreenY(pts.get(i + 1).y()));
+                    }
+                }
+                gc.setFill(Color.web("#00E5FF", 0.95));
+                double dotR = physicalToScreen(0.42);
+                for (int idx : indices) {
+                    if (idx >= 0 && idx < pts.size()) {
+                        double sx = getScreenX(pts.get(idx).x());
+                        double sy = getScreenY(pts.get(idx).y());
+                        gc.fillOval(sx - dotR, sy - dotR, dotR * 2, dotR * 2);
+                    }
+                }
             }
         }
 
@@ -1106,8 +1688,9 @@ public class EditorCanvas extends Canvas {
 
             for (com.perf2gerber.model.TextLabel label : board.getTextLabels()) {
                 boolean isActiveLayer = (label.getLayer() == activeLayer);
-                gc.setGlobalAlpha(isActiveLayer ? 1.0 : 0.2);
-                gc.setFill(Color.WHITE);
+                boolean isLabelSelected = selectedTextLabels.contains(label);
+                gc.setGlobalAlpha(isLabelSelected ? 1.0 : (isActiveLayer ? 1.0 : 0.2));
+                gc.setFill(isLabelSelected ? Color.web("#00E5FF") : Color.WHITE);
 
                 double sx = getScreenXFromPhys(label.getX());
                 double sy = getScreenYFromPhys(label.getY());
@@ -1133,7 +1716,7 @@ public class EditorCanvas extends Canvas {
         }
 
         // 6. HOVER RING INTELLIGENT
-        if (hoverGridX != null && hoverGridY != null) {
+        if (!isSelectingBox && hoverGridX != null && hoverGridY != null) {
             Pad p = board.getPad(hoverGridX, hoverGridY);
             if (p != null) {
                 boolean showRing = true;
@@ -1149,6 +1732,21 @@ public class EditorCanvas extends Canvas {
                     gc.strokeOval(sx - radius, sy - radius, radius * 2, radius * 2);
                 }
             }
+        }
+
+        // 7. BOÎTE DE SÉLECTION (MARQUEE)
+        if (isSelectingBox) {
+            double bx = Math.min(selectBoxStartX, selectBoxEndX);
+            double by = Math.min(selectBoxStartY, selectBoxEndY);
+            double bw = Math.abs(selectBoxEndX - selectBoxStartX);
+            double bh = Math.abs(selectBoxEndY - selectBoxStartY);
+            gc.setFill(Color.web("#00E5FF", 0.15));
+            gc.fillRect(bx, by, bw, bh);
+            gc.setStroke(Color.web("#00E5FF", 0.9));
+            gc.setLineWidth(1.5 / scale);
+            gc.setLineDashes(6.0 / scale, 4.0 / scale);
+            gc.strokeRect(bx, by, bw, bh);
+            gc.setLineDashes((double[]) null);
         }
 
         gc.restore();
@@ -1171,6 +1769,9 @@ public class EditorCanvas extends Canvas {
 
     private void drawComponent(GraphicsContext gc, Component c) {
         double gs = physicalToScreen(board.getGridSpacing());
+        boolean isSelected = selectedComponents.contains(c);
+        boolean isHighlighted = c.isHovered() || isSelected;
+        Color highlightColor = isSelected ? Color.web("#00E5FF") : Color.YELLOW;
 
         if (c instanceof FixedComponent) {
             FixedComponent fc = (FixedComponent) c;
@@ -1185,8 +1786,8 @@ public class EditorCanvas extends Canvas {
                 gc.rotate(fc.getRotation());
 
             if (isTransistor) {
-                if (c.isHovered()) {
-                    gc.setStroke(Color.YELLOW);
+                if (isHighlighted) {
+                    gc.setStroke(highlightColor);
                     gc.setLineWidth(3.0);
                     gc.strokeRect(-gs * 1.4, -gs * 0.4, gs * 2.8, gs * 0.8);
                 }
@@ -1230,8 +1831,8 @@ public class EditorCanvas extends Canvas {
                 double rectX = -gs * 3.5;
                 double rectY = -gs * 0.5;
 
-                if (c.isHovered()) {
-                    gc.setStroke(Color.YELLOW);
+                if (isHighlighted) {
+                    gc.setStroke(highlightColor);
                     gc.setLineWidth(3.0);
                     gc.strokeRect(rectX, rectY, bodyW, bodyH);
                 }
@@ -1280,8 +1881,8 @@ public class EditorCanvas extends Canvas {
                 double h = maxY - minY;
                 
                 gc.save();
-                if (c.isHovered()) {
-                    gc.setStroke(Color.YELLOW);
+                if (isHighlighted) {
+                    gc.setStroke(highlightColor);
                     gc.setLineWidth(3.0);
                     gc.strokeRect(minX, minY, w, h);
                 }
@@ -1340,8 +1941,8 @@ public class EditorCanvas extends Canvas {
             if (isCapacitor) {
                 double capW = halfW * 2.0;
                 double capH = physicalToScreen(board.getGridSpacing() * 0.9);
-                if (c.isHovered()) {
-                    gc.setStroke(Color.YELLOW);
+                if (isHighlighted) {
+                    gc.setStroke(highlightColor);
                     gc.setLineWidth(3.0);
                     gc.strokeOval(-capW / 2, -capH / 2, capW, capH);
                 }
@@ -1353,8 +1954,8 @@ public class EditorCanvas extends Canvas {
 
             } else if (isElectroCap) {
                 double capDiam = physicalToScreen(board.getGridSpacing() * 1.6);
-                if (c.isHovered()) {
-                    gc.setStroke(Color.YELLOW);
+                if (isHighlighted) {
+                    gc.setStroke(highlightColor);
                     gc.setLineWidth(3.0);
                     gc.strokeOval(-capDiam / 2, -capDiam / 2, capDiam, capDiam);
                 }
@@ -1378,8 +1979,8 @@ public class EditorCanvas extends Canvas {
             } else if (isDiode) {
                 double bodyW = physicalToScreen(board.getGridSpacing() * 1.5);
                 double bodyH = physicalToScreen(board.getGridSpacing() * 0.8);
-                if (c.isHovered()) {
-                    gc.setStroke(Color.YELLOW);
+                if (isHighlighted) {
+                    gc.setStroke(highlightColor);
                     gc.setLineWidth(3.0);
                     gc.strokeRect(-bodyW / 2, -bodyH / 2, bodyW, bodyH);
                 }
@@ -1398,8 +1999,8 @@ public class EditorCanvas extends Canvas {
 
             } else if (isLED) {
                 double capDiam = physicalToScreen(board.getGridSpacing() * 1.6);
-                if (c.isHovered()) {
-                    gc.setStroke(Color.YELLOW);
+                if (isHighlighted) {
+                    gc.setStroke(highlightColor);
                     gc.setLineWidth(3.0);
                     gc.strokeOval(-capDiam / 2, -capDiam / 2, capDiam, capDiam);
                 }
@@ -1441,8 +2042,8 @@ public class EditorCanvas extends Canvas {
             } else {
                 double bodyW = physicalToScreen(board.getGridSpacing() * 1.5);
                 double bodyH = physicalToScreen(board.getGridSpacing() * 0.8);
-                if (c.isHovered()) {
-                    gc.setStroke(Color.YELLOW);
+                if (isHighlighted) {
+                    gc.setStroke(highlightColor);
                     gc.setLineWidth(3.0);
                     gc.strokeRect(-bodyW / 2, -bodyH / 2, bodyW, bodyH);
                 }
@@ -1543,8 +2144,8 @@ public class EditorCanvas extends Canvas {
                     gc.strokeArc(shapeX, shapeY, shapeW, shapeH, angle, 180, javafx.scene.shape.ArcType.CHORD);
                 }
                 
-                if (c.isHovered()) {
-                    gc.setStroke(Color.YELLOW);
+                if (isHighlighted) {
+                    gc.setStroke(highlightColor);
                     gc.setLineWidth(3.0);
                     if (t.equals("RECTANGLE")) {
                         gc.strokeRect(shapeX, shapeY, shapeW, shapeH);
@@ -1575,6 +2176,7 @@ public class EditorCanvas extends Canvas {
 
     public void setBoard(Board newBoard) {
         this.board = newBoard;
+        clearSelectionInternal();
         updateSize();
         draw();
         undoStack.clear();

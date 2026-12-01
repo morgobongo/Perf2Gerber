@@ -192,7 +192,7 @@ public class GerberExporter {
     /**
      * Génère la couche Silkscreen (Sérigraphie) en convertissant le texte et les composants en tracés vectoriels.
      */
-    public static void exportSilkscreenLayer(Board board, Trace.Layer layer, File file) throws IOException {
+    public static void exportSilkscreenLayer(Board board, Trace.Layer layer, File file, boolean exportFootprints) throws IOException {
         try (FileWriter writer = new FileWriter(file)) {
             writer.write("G04 Fichier Silkscreen genere par Perf2Gerber*\n");
             writer.write("%TF.GenerationSoftware,Perf2Gerber*%\n");
@@ -233,17 +233,16 @@ public class GerberExporter {
             }
 
             // --- 2. Component footprints (TOP layer only for through-hole) ---
-            if (layer == Trace.Layer.TOP && board.getComponents() != null) {
+            if (layer == Trace.Layer.TOP && board.getComponents() != null && exportFootprints) {
                 double gs = board.getGridSpacing(); // grid spacing in mm
 
                 for (Component c : board.getComponents()) {
-                    if ("Visual Box".equals(c.getType()) || c instanceof com.perf2gerber.model.CustomComponent) {
-                        continue;
-                    }
                     if (c instanceof StretchComponent) {
                         exportStretchComponentSilkscreen(writer, (StretchComponent) c, gs);
                     } else if (c instanceof FixedComponent) {
                         exportFixedComponentSilkscreen(writer, (FixedComponent) c, gs);
+                    } else if (c instanceof com.perf2gerber.model.CustomComponent) {
+                        exportCustomComponentSilkscreen(writer, (com.perf2gerber.model.CustomComponent) c, gs);
                     }
                 }
             }
@@ -314,6 +313,22 @@ public class GerberExporter {
         boolean isElectroCap = "Capacitor (Polarized)".equals(sc.getType());
         boolean isDiode = "Diode".equals(sc.getType());
         boolean isLED = "LED".equals(sc.getType());
+        boolean isVisualBox = "Visual Box".equals(sc.getType());
+
+        if (isVisualBox) {
+            double minX = Math.min(x1mm, x2mm);
+            double maxX = Math.max(x1mm, x2mm);
+            double minY = Math.min(y1mm, y2mm);
+            double maxY = Math.max(y1mm, y2mm);
+            
+            java.awt.geom.Rectangle2D rect = new java.awt.geom.Rectangle2D.Double(minX, minY, maxX - minX, maxY - minY);
+            writeShape(writer, rect);
+            
+            if (sc.getName() != null) {
+                writeTextAtPosition(writer, sc.getName(), midX, midY, 0, 0, 0, 2.0);
+            }
+            return;
+        }
 
         // --- Determine body half-width (same ratios as EditorCanvas) ---
         double halfW;
@@ -489,6 +504,46 @@ public class GerberExporter {
                 textAt.translate(textCX, textCY);
                 textAt.rotate(Math.toRadians(90));
                 writeTextAtOrigin(writer, textToDraw, textAt, 1.5);
+            }
+        }
+    }
+
+    /**
+     * Exports a CustomComponent footprint to silkscreen.
+     */
+    private static void exportCustomComponentSilkscreen(FileWriter writer, com.perf2gerber.model.CustomComponent cc, double gs) throws IOException {
+        double anchorX = cc.getStartX() * gs;
+        double anchorY = cc.getStartY() * gs;
+
+        java.awt.geom.AffineTransform at = new java.awt.geom.AffineTransform();
+        at.translate(anchorX, anchorY);
+        at.rotate(Math.toRadians(-cc.getRotation()));
+
+        for (com.perf2gerber.model.CustomComponent.ShapeDef shape : cc.getShapes()) {
+            double x = shape.offsetX * gs;
+            double y = shape.offsetY * gs;
+            double w = shape.width * gs;
+            double h = shape.height * gs;
+            
+            String t = shape.type != null ? shape.type : "RECTANGLE";
+            java.awt.Shape javaShape = null;
+
+            if (t.equals("RECTANGLE")) {
+                javaShape = new java.awt.geom.Rectangle2D.Double(x, y, w, h);
+            } else if (t.equals("CIRCLE")) {
+                javaShape = new java.awt.geom.Ellipse2D.Double(x, y, w, h);
+            } else if (t.startsWith("SEMICIRCLE")) {
+                double angle = 0;
+                if (t.equals("SEMICIRCLE_TOP")) angle = 0;
+                else if (t.equals("SEMICIRCLE_BOTTOM")) angle = 180;
+                else if (t.equals("SEMICIRCLE_LEFT")) angle = 90;
+                else if (t.equals("SEMICIRCLE_RIGHT")) angle = 270;
+                
+                javaShape = new java.awt.geom.Arc2D.Double(x, y, w, h, angle, 180, java.awt.geom.Arc2D.CHORD);
+            }
+
+            if (javaShape != null) {
+                writeShape(writer, at.createTransformedShape(javaShape));
             }
         }
     }

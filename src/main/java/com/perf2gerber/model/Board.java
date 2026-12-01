@@ -62,17 +62,19 @@ public class Board {
         // 1. Recreate grid and copy old pad states with the correct offset
         for (int x = 0; x < newColumns; x++) {
             for (int y = 0; y < newRows; y++) {
-                // On utilise le defaultCopperDiameter qui est mis à jour dynamiquement
-                newGrid[x][y] = new Pad(x, y, defaultCopperDiameter, defaultHoleDiameter);
-
                 // Map to the old grid to see if it was used
                 int oldX = x - addLeft;
                 int oldY = y - addBottom;
 
                 if (oldX >= 0 && oldX < this.columns && oldY >= 0 && oldY < this.rows) {
-                    if (this.grid[oldX][oldY].isUsed()) {
+                    Pad oldPad = this.grid[oldX][oldY];
+                    newGrid[x][y] = new Pad(x, y, oldPad.getCopperDiameter(), oldPad.getHoleDiameter());
+                    if (oldPad.isUsed()) {
                         newGrid[x][y].activate();
                     }
+                } else {
+                    // On utilise le defaultCopperDiameter qui est mis à jour dynamiquement
+                    newGrid[x][y] = new Pad(x, y, defaultCopperDiameter, defaultHoleDiameter);
                 }
             }
         }
@@ -80,11 +82,30 @@ public class Board {
         // 2. Shift all existing traces
         // If we added columns to the left, everything shifts right (+addLeft).
         // If we added rows to the bottom, everything shifts up (+addBottom).
-        for (Trace trace : traces) {
-            trace.shiftPoints(addLeft, addBottom);
+        if (traces != null) {
+            for (Trace trace : traces) {
+                trace.shiftPoints(addLeft, addBottom);
+            }
         }
 
-        // 3. Apply changes
+        // 3. Shift all existing components (Fixed, Stretch, Custom)
+        if (components != null && (addLeft != 0 || addBottom != 0)) {
+            for (Component component : components) {
+                component.shift(addLeft, addBottom);
+            }
+        }
+
+        // 4. Shift all existing text labels (physical coordinates in mm)
+        if (textLabels != null && (addLeft != 0 || addBottom != 0)) {
+            double dxMm = addLeft * gridSpacing;
+            double dyMm = addBottom * gridSpacing;
+            for (TextLabel label : textLabels) {
+                label.setX(label.getX() + dxMm);
+                label.setY(label.getY() + dyMm);
+            }
+        }
+
+        // 5. Apply changes
         this.columns = newColumns;
         this.rows = newRows;
         this.grid = newGrid;
